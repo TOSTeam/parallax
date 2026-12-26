@@ -126,9 +126,19 @@ function ax.util:Include(path, realm)
     end
 end
 
+local REALM_SORT_PRIORITY = { sh_ = 1, cl_ = 2, sv_ = 3 }
+
+local function SortFilesByRealm(a, b)
+    local pa = REALM_SORT_PRIORITY[string.sub(string.lower(a), 1, 3)] or 4
+    local pb = REALM_SORT_PRIORITY[string.sub(string.lower(b), 1, 3)] or 4
+    if ( pa != pb ) then return pa < pb end
+
+    return a < b
+end
+
 --- Recursively includes all `.lua` files found under a directory.
 -- On the first call (not from recursion), the calling file's directory is detected via `debug.getinfo` and prepended to `directory` to resolve relative paths correctly. Subsequent recursive calls pass `fromLua = true` to skip that detection step.
--- Each `.lua` file is passed to `Include`, which handles realm detection and `AddCSLuaFile`/`include` routing. Subdirectories are processed depth-first.
+-- Each `.lua` file is passed to `Include`, which handles realm detection and `AddCSLuaFile`/`include` routing. Files sort with `sh_` first, then `cl_`, then `sv_`, alphabetically within each group. Subdirectories are processed depth-first.
 -- Files and directories listed in `toSkip` (as keys, e.g. `{ ["boot.lua"] = true }`) are silently skipped. The optional `timeFilter` (in seconds) skips files that have not been modified within that time window — useful for selective hot-reload workflows.
 -- @realm shared
 -- @param directory string Path to the directory to scan, relative to the LUA mount or the calling file's directory.
@@ -167,11 +177,17 @@ function ax.util:IncludeDirectory(directory, fromLua, toSkip, timeFilter)
 
     -- Get all files in the directory
     local files, directories = file.Find(directory .. "*", "LUA")
+    table.sort(files, SortFilesByRealm)
 
     -- Include all files found in the directory
     for i = 1, #files do
         local fileName = files[i]
         local filePath = directory .. fileName
+
+        -- Only Lua files belong in an include pass
+        if ( !string.EndsWith(fileName, ".lua") ) then
+            continue
+        end
 
         -- Skip files in the toSkip list
         if ( toSkip and toSkip[fileName] ) then
@@ -188,8 +204,8 @@ function ax.util:IncludeDirectory(directory, fromLua, toSkip, timeFilter)
             local fileTime = file.Time(filePath, "LUA")
             local currentTime = os.time()
 
-            if ( fileTime and (currentTime - fileTime) < timeFilter ) then
-                ax.util:PrintWarning("Skipping unchanged file (modified " .. (currentTime - fileTime) .. "s ago): " .. fileName)
+            if ( fileTime and (currentTime - fileTime) > timeFilter ) then
+                ax.util:PrintDebug("Skipping unchanged file (modified " .. (currentTime - fileTime) .. "s ago): " .. fileName)
                 continue
             end
         end

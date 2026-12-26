@@ -436,6 +436,8 @@ end
 return MODULE
 ```
 
+When `MODULE.autoload` is not `false`, a directory module auto-loads its standard folders (`libraries`, `meta`, `core`, `hooks`, `networking`, `interface`), other top-level folders, content registries and `entities/`. When `MODULE.autoload == false`, Parallax loads only `boot.lua`, then runs `MODULE:OnLoaded()` and `AttachHooks`. The module includes every other file itself with `ax.util:Include` or `ax.util:IncludeDirectory`, and registers SWEPs or entities with `ax.util:LoadEntities`. On hot reload, a module reloads all of its files when any Lua file in its folder changed. `OnLoaded` runs after each reloaded module. `PostLuaRefresh` runs once after the whole reload pass. `ax.hotReloadNow()` runs an unfiltered reload pass at once.
+
 ---
 
 ## Understanding the Loading Flow

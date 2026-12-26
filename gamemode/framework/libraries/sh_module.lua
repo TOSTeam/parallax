@@ -16,162 +16,173 @@
 ax.module = ax.module or {}
 ax.module.stored = ax.module.stored or {}
 
+local STANDARD_DIRS = { "libraries", "meta", "core", "hooks", "networking", "interface" }
+
+local function BuildSkipDirs(module)
+    local skipDirs = {
+        ["libraries"] = true,
+        ["meta"] = true,
+        ["core"] = true,
+        ["hooks"] = true,
+        ["networking"] = true,
+        ["interface"] = true,
+        ["factions"] = true,
+        ["classes"] = true,
+        ["ranks"] = true,
+        ["items"] = true,
+        ["entities"] = true,
+        ["boot.lua"] = true,
+    }
+
+    if ( istable(module.ignorePaths) ) then
+        for _, ignorePath in ipairs(module.ignorePaths) do
+            skipDirs[ignorePath] = true
+        end
+    end
+
+    return skipDirs
+end
+
+local function IsFileRecent(filePath, timeFilter)
+    if ( !isnumber(timeFilter) or timeFilter <= 0 ) then return true end
+
+    local fileTime = file.Time(filePath, "LUA")
+    if ( !fileTime ) then return true end
+
+    return os.time() - fileTime <= timeFilter
+end
+
+local function HasRecentFiles(dirPath, timeFilter)
+    if ( !isnumber(timeFilter) or timeFilter <= 0 ) then return true end
+
+    local files, directories = file.Find(dirPath .. "/*", "LUA")
+
+    for i = 1, #files do
+        local fileName = files[i]
+        if ( !string.EndsWith(fileName, ".lua") ) then continue end
+
+        if ( IsFileRecent(dirPath .. "/" .. fileName, timeFilter) ) then
+            return true
+        end
+    end
+
+    for i = 1, #directories do
+        if ( HasRecentFiles(dirPath .. "/" .. directories[i], timeFilter) ) then
+            return true
+        end
+    end
+
+    return false
+end
+
 --- Include and load modules from a directory path.
 -- Automatically loads both single-file modules and directory-based modules with boot.lua.
--- For directory modules, includes all standard framework directories in proper order.
+-- When MODULE.autoload is not false, a directory module loads its standard folders, extra
+-- folders, registries and entities/ before OnLoaded. When MODULE.autoload == false, Parallax
+-- loads only boot.lua and then runs OnLoaded and AttachHooks. The module includes every other
+-- file itself through ax.util:Include, ax.util:IncludeDirectory and ax.util:LoadEntities.
+-- During a time-filtered reload a module reloads as a whole unit when any of its files changed.
 -- @realm shared
 -- @param path string The directory path to search for modules
+-- @param timeFilter number|nil Only reload directory modules with a file modified within this many seconds.
 -- @usage ax.module:Include("parallax/gamemode/modules")
 function ax.module:Include(path, timeFilter)
     local files, directories = file.Find(path .. "/*", "LUA")
 
-    if ( files[1] != nil ) then
-        for i = 1, #files do
-            local fileName = files[i]
-            local filePath = path .. "/" .. fileName
+    for i = 1, #files do
+        local fileName = files[i]
+        local filePath = path .. "/" .. fileName
 
-            -- Check file modification time if timeFilter is provided
-            if ( isnumber(timeFilter) and timeFilter > 0 ) then
-                local fileTime = file.Time(filePath, "LUA")
-                local currentTime = os.time()
-
-                if ( fileTime and (currentTime - fileTime) > timeFilter ) then
-                    ax.util:PrintDebug("Skipping unchanged module file (modified " .. (currentTime - fileTime) .. "s ago): " .. fileName)
-                    continue
-                end
-            end
-
-            local moduleName = string.StripExtension(fileName)
-            if ( string.sub(moduleName, 1, 1) == "_" ) then
-                ax.util:PrintDebug("Skipping deprecated module file: " .. fileName)
-                continue
-            end
-
-            local prefix = string.sub(moduleName, 1, 3)
-            if ( prefix == "sh_" or prefix == "cl_" or prefix == "sv_" ) then
-                moduleName = string.sub(moduleName, 4)
-            end
-
-            local scope = "schema"
-            if ( string.StartWith(path, "parallax/") ) then
-                scope = "framework"
-            end
-
-            if ( self.stored[moduleName] ) then
-                MODULE = self.stored[moduleName]
-                ax.util:PrintDebug("Reloading module \"" .. tostring(MODULE.name) .. "\" from file: " .. fileName)
-            else
-                MODULE = MODULE or { uniqueID = moduleName, scope = scope, folder = moduleName }
-            end
-
-            ax.util:Include(filePath)
-            ax.module.stored[moduleName] = MODULE
-
-            ax.hook:AttachHooks(MODULE, "module." .. tostring(MODULE.uniqueID))
-
-            ax.util:PrintSuccess("Module \"" .. tostring(MODULE.name) .. "\" initialized successfully.")
-
-            MODULE = nil
+        if ( !IsFileRecent(filePath, timeFilter) ) then
+            ax.util:PrintDebug("Skipping unchanged module file: " .. fileName)
+            continue
         end
+
+        local moduleName = string.StripExtension(fileName)
+        if ( string.sub(moduleName, 1, 1) == "_" ) then
+            ax.util:PrintDebug("Skipping deprecated module file: " .. fileName)
+            continue
+        end
+
+        local prefix = string.sub(moduleName, 1, 3)
+        if ( prefix == "sh_" or prefix == "cl_" or prefix == "sv_" ) then
+            moduleName = string.sub(moduleName, 4)
+        end
+
+        local scope = string.StartWith(path, "parallax/") and "framework" or "schema"
+        local previousModule = MODULE
+
+        MODULE = { uniqueID = moduleName, scope = scope, folder = moduleName }
+        ax.util:Include(filePath)
+        local loadedFileModule = MODULE
+        self.stored[moduleName] = loadedFileModule
+
+        ax.hook:AttachHooks(loadedFileModule, "module." .. tostring(loadedFileModule.uniqueID))
+
+        ax.util:PrintSuccess("Module \"" .. tostring(loadedFileModule.name or moduleName) .. "\" initialized successfully.")
+        MODULE = previousModule
     end
 
-    if ( directories[1] != nil ) then
-        for i = 1, #directories do
-            local dirName = directories[i]
-            local bootFile = path .. "/" .. dirName .. "/boot.lua"
-            if ( file.Exists(bootFile, "LUA") ) then
-                -- Check boot file modification time if timeFilter is provided
-                local shouldSkip = false
-                if ( isnumber(timeFilter) and timeFilter > 0 ) then
-                    local fileTime = file.Time(bootFile, "LUA")
-                    local currentTime = os.time()
+    for i = 1, #directories do
+        local dirName = directories[i]
+        local dirPath = path .. "/" .. dirName
+        local bootFile = dirPath .. "/boot.lua"
 
-                    if ( fileTime and (currentTime - fileTime) > timeFilter ) then
-                        ax.util:PrintDebug("Skipping unchanged module boot file (modified " .. (currentTime - fileTime) .. "s ago): " .. bootFile)
-                        shouldSkip = true
-                    end
-                end
+        if ( !file.Exists(bootFile, "LUA") ) then continue end
 
-                if ( string.sub(dirName, 1, 1) == "_" ) then
-                    ax.util:PrintDebug("Skipping deprecated module directory: " .. dirName)
-                    continue
-                end
-
-                local scope = "schema"
-                if ( string.StartWith(path, "parallax/") ) then
-                    scope = "framework"
-                end
-
-                if ( !shouldSkip ) then
-                    if ( self.stored[moduleName] ) then
-                        MODULE = self.stored[moduleName]
-                        ax.util:PrintDebug("Reloading module \"" .. tostring(MODULE.name) .. "\" from directory: " .. dirName)
-                    else
-                        MODULE = MODULE or { uniqueID = dirName, scope = scope, folder = dirName }
-                    end
-
-                    local shouldLoad = ax.util:Include(bootFile, "shared")
-                    if ( shouldLoad == false ) then
-                        ax.util:PrintDebug("Module \"" .. tostring(MODULE.name) .. "\" returned false on boot, skipping load.")
-                        MODULE = nil
-                        continue
-                    end
-
-                    ax.util:IncludeDirectory(path .. "/" .. dirName .. "/libraries", true, nil, timeFilter)
-                    ax.util:IncludeDirectory(path .. "/" .. dirName .. "/meta", true, nil, timeFilter)
-                    ax.util:IncludeDirectory(path .. "/" .. dirName .. "/core", true, nil, timeFilter)
-                    ax.util:IncludeDirectory(path .. "/" .. dirName .. "/hooks", true, nil, timeFilter)
-                    ax.util:IncludeDirectory(path .. "/" .. dirName .. "/networking", true, nil, timeFilter)
-                    ax.util:IncludeDirectory(path .. "/" .. dirName .. "/interface", true, nil, timeFilter)
-
-                    if ( MODULE.autoload != false ) then
-                        local skipDirs = {
-                            ["libraries"] = true,
-                            ["meta"] = true,
-                            ["core"] = true,
-                            ["hooks"] = true,
-                            ["networking"] = true,
-                            ["interface"] = true,
-                            ["factions"] = true,
-                            ["classes"] = true,
-                            ["ranks"] = true,
-                            ["items"] = true,
-                            ["entities"] = true,
-                            ["boot.lua"] = true,
-                        }
-
-                        if ( istable(MODULE.ignorePaths) ) then
-                            for _, ignorePath in ipairs(MODULE.ignorePaths) do
-                                skipDirs[ignorePath] = true
-                            end
-                        end
-
-                        ax.util:IncludeDirectory(path .. "/" .. dirName, true, skipDirs, timeFilter)
-                    end
-
-                    ax.faction:Include(path .. "/" .. dirName .. "/factions", timeFilter)
-                    ax.class:Include(path .. "/" .. dirName .. "/classes", timeFilter)
-                    ax.rank:Include(path .. "/" .. dirName .. "/ranks", timeFilter)
-                    ax.item:Include(path .. "/" .. dirName .. "/items", timeFilter)
-                    ax.util:LoadEntities(path .. "/" .. dirName .. "/entities", timeFilter)
-                    ax.util:PrintSuccess("Module \"" .. tostring(MODULE.name) .. "\" initialized successfully.")
-                    ax.module.stored[MODULE.uniqueID] = MODULE
-
-                    if ( isfunction(MODULE.OnLoaded) ) then
-                        MODULE:OnLoaded()
-                    end
-
-                    ax.hook:AttachHooks(MODULE, "module." .. tostring(MODULE.uniqueID))
-
-                    hook.Run("OnModuleLoaded", MODULE)
-                    MODULE = nil
-                end
-            end
+        if ( string.sub(dirName, 1, 1) == "_" ) then
+            ax.util:PrintDebug("Skipping deprecated module directory: " .. dirName)
+            continue
         end
+
+        if ( self.stored[dirName] != nil and !HasRecentFiles(dirPath, timeFilter) ) then
+            ax.util:PrintDebug("Skipping unchanged module (no files modified within " .. timeFilter .. "s): " .. dirName)
+            continue
+        end
+
+        local scope = string.StartWith(path, "parallax/") and "framework" or "schema"
+        local previousModule = MODULE
+
+        MODULE = { uniqueID = dirName, scope = scope, folder = dirName }
+
+        local shouldLoad = ax.util:Include(bootFile, "shared")
+        if ( shouldLoad == false ) then
+            ax.util:PrintDebug("Module \"" .. dirName .. "\" returned false on boot, skipping load.")
+            MODULE = previousModule
+            continue
+        end
+
+        local loadedModule = MODULE
+        self.stored[dirName] = loadedModule
+
+        if ( loadedModule.autoload != false ) then
+            for _, subDir in ipairs(STANDARD_DIRS) do
+                ax.util:IncludeDirectory(dirPath .. "/" .. subDir, true, nil)
+            end
+
+            ax.util:IncludeDirectory(dirPath, true, BuildSkipDirs(loadedModule))
+
+            ax.faction:Include(dirPath .. "/factions")
+            ax.class:Include(dirPath .. "/classes")
+            ax.rank:Include(dirPath .. "/ranks")
+            ax.item:Include(dirPath .. "/items")
+            ax.util:LoadEntities(dirPath .. "/entities")
+        end
+
+        ax.util:PrintSuccess("Module \"" .. tostring(loadedModule.name) .. "\" initialized successfully.")
+
+        if ( isfunction(loadedModule.OnLoaded) ) then
+            loadedModule:OnLoaded()
+        end
+
+        ax.hook:AttachHooks(loadedModule, "module." .. tostring(loadedModule.uniqueID))
+        hook.Run("OnModuleLoaded", loadedModule)
+
+        MODULE = previousModule
     end
 
     if ( files[1] == nil and directories[1] == nil ) then
-        ax.util:PrintDebug(color_error, "No modules found in path: " .. path)
+        ax.util:PrintDebug("No modules found in path: " .. path)
     end
 end
 

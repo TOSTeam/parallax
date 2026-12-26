@@ -26,10 +26,17 @@ end
 AX_CONVAR_HOTRELOAD = AX_CONVAR_HOTRELOAD or CreateConVar("ax_hotreload", "1", FCVAR_ARCHIVE + FCVAR_REPLICATED, "Enable or disable hot-reloading of Parallax Framework components.")
 AX_CONVAR_HOTRELOAD_TIME = AX_CONVAR_HOTRELOAD_TIME or CreateConVar("ax_hotreload_time", "60", FCVAR_ARCHIVE + FCVAR_REPLICATED, "Time in seconds to use as a filter when hot-reloading. Set to 0 to disable filtering.")
 
-local function OnHotReloadOnce()
-    local timeFilter = AX_CONVAR_HOTRELOAD:GetBool() and AX_CONVAR_HOTRELOAD_TIME:GetInt() or nil
-    if ( timeFilter ) then
-        ax.util:PrintDebug("OnReloaded: Using time filter of " .. timeFilter .. " seconds for hot-reload optimization")
+local DEBOUNCE = 0.15
+local RELOAD_TIMER = "ax.reload.debounce." .. (SERVER and "sv" or CLIENT and "cl")
+
+local function OnHotReloadOnce(bFull)
+    local timeFilter
+    if ( !bFull and AX_CONVAR_HOTRELOAD:GetBool() ) then
+        local seconds = AX_CONVAR_HOTRELOAD_TIME:GetInt()
+        if ( seconds > 0 ) then
+            timeFilter = seconds
+            ax.util:PrintDebug("OnReloaded: Using time filter of " .. timeFilter .. " seconds for hot-reload optimization")
+        end
     end
 
     -- framework/libraries isn't part of the hot-reloaded directories below (it's core,
@@ -49,6 +56,18 @@ local function OnHotReloadOnce()
     if ( CLIENT ) then
         ax.font:Load()
     end
+
+    -- Fires once after every module and schema pass has finished. Module OnLoaded runs
+    -- per reloaded module, so prefer OnLoaded unless the work needs the whole pass done.
+    hook.Run("PostLuaRefresh")
+end
+
+--- Runs a full, unfiltered reload pass immediately and fires PostLuaRefresh once.
+-- @realm shared
+-- @usage ax.hotReloadNow()
+ax.hotReloadNow = function()
+    timer.Remove(RELOAD_TIMER)
+    OnHotReloadOnce(true)
 end
 
 concommand.Add("ax_hotreload_now", function(client, command, arguments)
@@ -57,7 +76,7 @@ concommand.Add("ax_hotreload_now", function(client, command, arguments)
         return
     end
 
-    OnHotReloadOnce()
+    ax.hotReloadNow()
 end)
 
 concommand.Add("ax", function(client, cmd, args)
@@ -105,33 +124,9 @@ end, function()
     return commands
 end)
 
-local DEBOUNCE = 0.15
-local NAME = "ax.reload.debounce." .. (SERVER and "sv" or CLIENT and "cl")
-hook.Add("OnReloaded", NAME, function()
-    local r = ax._reload or { pingAt = 0, armed = false, frame = -1 }
-    local now = SysTime()
-
-    if ( r.frame == FrameNumber() ) then
-        ax.util:PrintDebug("OnReloaded: Already processed this frame, skipping")
-        return
-    end
-
-    r.frame = FrameNumber()
-    r.pingAt = now
-
-    if ( r.armed ) then
-        ax.util:PrintDebug("OnReloaded: Reload already armed, skipping re-arming")
-        return
-    end
-
-    r.armed = true
-
-    timer.Create(NAME, 0.05, 0, function()
-        if ( SysTime() - r.pingAt >= DEBOUNCE ) then
-            timer.Remove(NAME)
-            r.armed = false
-            OnHotReloadOnce()
-        end
+hook.Add("OnReloaded", RELOAD_TIMER, function()
+    timer.Create(RELOAD_TIMER, DEBOUNCE, 1, function()
+        OnHotReloadOnce()
     end)
 end)
 

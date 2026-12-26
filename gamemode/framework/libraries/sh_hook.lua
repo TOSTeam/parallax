@@ -47,7 +47,10 @@ function ax.hook:AttachHooks(tbl, identifier)
 
         hook.Add(event, hookName, function(...)
             local resolved = tbl[event]
-            if ( !isfunction(resolved) ) then return end
+            if ( !isfunction(resolved) ) then
+                hook.Remove(event, hookName)
+                return
+            end
 
             return resolved(tbl, ...)
         end)
