@@ -59,7 +59,26 @@ function ax.util:DetectFileRealm(file)
     return "shared"
 end
 
+ax.util.reloadFiles = ax.util.reloadFiles or {}
+
 local function SafeInclude(path)
+    local override = ax.util.reloadFiles[path]
+    if ( override != nil ) then
+        local chunk, err = CompileString(override, "gamemodes/" .. path, false)
+        if ( !isfunction(chunk) ) then
+            ax.util:PrintError("Failed to compile pushed file: " .. path .. " - Error: " .. tostring(err))
+            return nil
+        end
+
+        local ok, result = pcall(chunk)
+        if ( !ok ) then
+            ax.util:PrintWarning("Failed to include pushed file: " .. path .. " - Error: " .. tostring(result))
+            return nil
+        end
+
+        return result
+    end
+
     local success, result = pcall(include, path)
     if ( !success ) then
         ax.util:PrintWarning("Failed to include file: " .. path .. " - Error: " .. result)
@@ -101,6 +120,10 @@ function ax.util:Include(path, realm)
     -- Normalize path separators
     path = string.gsub(path, "\\", "/")
     path = string.gsub(path, "^/+", "") -- Remove leading slashes
+
+    if ( ax.util.reloadPassFiles ) then
+        ax.util.reloadPassFiles[path] = true
+    end
 
     -- Determine the realm if not provided
     if ( !isstring(realm) or realm == "" ) then

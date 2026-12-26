@@ -43,6 +43,8 @@ local function OnHotReloadOnce(bFull)
     -- loaded once by the engine's addon autoloader) - re-run the built-in inventory
     -- type registration explicitly so it survives a reload the same way schema/module
     -- registrations do.
+    ax.util.reloadPassFiles = {}
+
     ax.inventory:RegisterBuiltinTypes()
 
     ax.util:IncludeDirectory("parallax/gamemode/localization", true, nil, timeFilter)
@@ -55,6 +57,13 @@ local function OnHotReloadOnce(bFull)
 
     if ( CLIENT ) then
         ax.font:Load()
+    end
+
+    local includedFiles = ax.util.reloadPassFiles
+    ax.util.reloadPassFiles = nil
+
+    if ( SERVER and ax.hotreload ) then
+        ax.hotreload:SendDelta(includedFiles)
     end
 
     -- Fires once after every module and schema pass has finished. Module OnLoaded runs
