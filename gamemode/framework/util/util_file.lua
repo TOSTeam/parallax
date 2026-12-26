@@ -122,7 +122,7 @@ function ax.util:Include(path, realm)
     path = string.gsub(path, "^/+", "") -- Remove leading slashes
 
     if ( ax.util.reloadPassFiles ) then
-        ax.util.reloadPassFiles[path] = true
+        ax.util.reloadPassFiles[#ax.util.reloadPassFiles + 1] = path
     end
 
     -- Determine the realm if not provided

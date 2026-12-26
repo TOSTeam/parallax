@@ -11,34 +11,140 @@
 
 --- Development hot reload code push. When ax_hotreload_push is enabled on the server, each
 -- reload pass sends the changed shared and client Lua files that the server just included.
--- The client stores them in ax.util.reloadFiles, so its own reload pass reads the new code
--- instead of the stale file pack from connect time. Off by default. Never enable on a public server.
+-- Chunks go out over several server ticks to avoid reliable channel bursts. The client runs
+-- only the changed files and fires PostLuaRefresh once. Off by default. Never enable on a public server.
 -- @module ax.hotreload
 
 ax.hotreload = ax.hotreload or {}
 ax.hotreload.lastSentCRC = ax.hotreload.lastSentCRC or {}
+ax.hotreload.sendQueue = ax.hotreload.sendQueue or {}
+ax.hotreload.queueHead = ax.hotreload.queueHead or 1
 
 local NET_NAME = "ax.hotreload.push"
 local CHUNK_SIZE = 16384
+local MAX_MESSAGES_PER_TICK = 2
 
 local cvarEnabled = CreateConVar("ax_hotreload_push", "0", FCVAR_ARCHIVE + FCVAR_REPLICATED, "Push changed shared/client Lua files to clients on hot reload. Development servers only.")
+
+-- 4-byte little-endian lengths avoid net.WriteString limits and JSON parser limits.
+local function PackLength(n)
+    return string.char(n % 256, math.floor(n / 256) % 256, math.floor(n / 65536) % 256, math.floor(n / 16777216) % 256)
+end
+
+local function UnpackLength(s, pos)
+    local b1, b2, b3, b4 = string.byte(s, pos, pos + 3)
+    if ( !b4 ) then return nil end
+
+    return b1 + b2 * 256 + b3 * 65536 + b4 * 16777216, pos + 4
+end
+
+local function SerializeEntries(entries)
+    local parts = { PackLength(#entries) }
+
+    for _, entry in ipairs(entries) do
+        parts[#parts + 1] = PackLength(#entry.path)
+        parts[#parts + 1] = entry.path
+        parts[#parts + 1] = PackLength(#entry.code)
+        parts[#parts + 1] = entry.code
+    end
+
+    return table.concat(parts)
+end
+
+local function DeserializeEntries(data)
+    if ( !isstring(data) ) then return nil end
+
+    local count, pos = UnpackLength(data, 1)
+    if ( !count or count > 10000 ) then return nil end
+
+    local entries = {}
+
+    for i = 1, count do
+        local pathLen
+        pathLen, pos = UnpackLength(data, pos)
+        if ( !pathLen or pos + pathLen - 1 > #data ) then return nil end
+
+        local path = string.sub(data, pos, pos + pathLen - 1)
+        pos = pos + pathLen
+
+        local codeLen
+        codeLen, pos = UnpackLength(data, pos)
+        if ( !codeLen or pos + codeLen - 1 > #data ) then return nil end
+
+        entries[i] = { path = path, code = string.sub(data, pos, pos + codeLen - 1) }
+        pos = pos + codeLen
+    end
+
+    if ( pos != #data + 1 ) then return nil end
+
+    return entries
+end
 
 if ( SERVER ) then
     util.AddNetworkString(NET_NAME)
 
-    --- Sends the changed shared and client files of a finished reload pass to all clients.
-    -- Files are compared by content CRC against what was last sent. When nothing shared or
-    -- client changed, no packets are sent and clients keep their current code.
+    hook.Add("Tick", "ax.hotreload.queue", function()
+        local queue = ax.hotreload.sendQueue
+        local head = ax.hotreload.queueHead
+
+        if ( head > #queue ) then
+            if ( #queue > 0 ) then
+                table.Empty(queue)
+                ax.hotreload.queueHead = 1
+            end
+
+            return
+        end
+
+        for _ = 1, MAX_MESSAGES_PER_TICK do
+            local packet = queue[head]
+            if ( !packet ) then break end
+
+            queue[head] = nil
+            head = head + 1
+
+            if ( packet.kind == 1 ) then
+                net.Start(NET_NAME)
+                    net.WriteUInt(1, 4)
+                    net.WriteUInt(packet.chunkCount, 16)
+                    net.WriteUInt(packet.total, 32)
+                net.Broadcast()
+            else
+                net.Start(NET_NAME)
+                    net.WriteUInt(2, 4)
+                    net.WriteUInt(packet.index, 16)
+                    net.WriteUInt(#packet.data, 16)
+                    net.WriteData(packet.data, #packet.data)
+                net.Broadcast()
+            end
+        end
+
+        ax.hotreload.queueHead = head
+
+        if ( head > #queue ) then
+            table.Empty(queue)
+            ax.hotreload.queueHead = 1
+        end
+    end)
+
+    --- Queues the changed shared and client files of a reload pass for clients.
+    -- Files are compared by content CRC against what was last queued. Packets leave through
+    -- a per-tick queue so reliable buffers never overflow in one tick.
     -- @realm server
-    -- @param includedFiles table<string, boolean> Set of normalized file paths the server included.
+    -- @param includedFiles string[] Ordered list of normalized file paths the server included.
     function ax.hotreload:SendDelta(includedFiles)
         if ( !cvarEnabled:GetBool() or !istable(includedFiles) ) then return end
 
-        local delta = {}
-        local fileCount = 0
+        local entries = {}
+        local newCRC = {}
+        local seen = {}
 
-        for path in pairs(includedFiles) do
+        for _, path in ipairs(includedFiles) do
+            if ( seen[path] ) then continue end
+            seen[path] = true
+
             if ( ax.util:DetectFileRealm(path) == "server" ) then continue end
+            if ( path == "boot.lua" or string.EndsWith(path, "/boot.lua") ) then continue end
 
             local code = file.Read(path, "LUA")
             if ( !isstring(code) ) then continue end
@@ -46,14 +152,13 @@ if ( SERVER ) then
             local crc = util.CRC(code)
             if ( self.lastSentCRC[path] == crc ) then continue end
 
-            delta[path] = code
-            self.lastSentCRC[path] = crc
-            fileCount = fileCount + 1
+            entries[#entries + 1] = { path = path, code = code }
+            newCRC[path] = crc
         end
 
-        if ( fileCount == 0 ) then return end
+        if ( #entries == 0 ) then return end
 
-        local compressed = util.Compress(util.TableToJSON(delta))
+        local compressed = util.Compress(SerializeEntries(entries))
         if ( !isstring(compressed) or #compressed == 0 ) then
             ax.util:PrintWarning("Hotreload push: failed to compress Lua delta.")
             return
@@ -61,58 +166,84 @@ if ( SERVER ) then
 
         local total = #compressed
         local chunkCount = math.ceil(total / CHUNK_SIZE)
+        local queue = self.sendQueue
 
-        net.Start(NET_NAME)
-            net.WriteUInt(1, 4)
-            net.WriteUInt(chunkCount, 16)
-            net.WriteUInt(total, 32)
-        net.Send(nil)
+        queue[#queue + 1] = { kind = 1, chunkCount = chunkCount, total = total }
 
         for i = 1, chunkCount do
             local from = ( i - 1 ) * CHUNK_SIZE + 1
             local chunk = string.sub(compressed, from, from + CHUNK_SIZE - 1)
-
-            net.Start(NET_NAME)
-                net.WriteUInt(2, 4)
-                net.WriteUInt(i, 16)
-                net.WriteData(chunk, #chunk)
-            net.Send(nil)
+            queue[#queue + 1] = { kind = 2, index = i, data = chunk }
         end
 
-        ax.util:PrintSuccess(string.format("Hotreload push: sent %d changed Lua file(s) to clients (%d compressed bytes).", fileCount, total))
+        for path, crc in pairs(newCRC) do
+            self.lastSentCRC[path] = crc
+        end
+
+        ax.util:PrintSuccess(string.format("Hotreload push: queued %d changed Lua file(s) for clients (%d compressed bytes, %d chunks).", #entries, total, chunkCount))
     end
 end
 
 if ( CLIENT ) then
     local incoming = nil
 
-    local function ApplyDelta(compressed)
-        local json = compressed and util.Decompress(compressed) or nil
-        local files = isstring(json) and util.JSONToTable(json) or nil
-        if ( !istable(files) ) then
-            ax.util:PrintWarning("Hotreload push: received an invalid Lua delta, reload pass skipped.")
+    local function ApplyDelta(compressed, expectedBytes)
+        if ( !isstring(compressed) or #compressed != expectedBytes ) then
+            ax.util:PrintWarning("Hotreload push: byte count mismatch, delta skipped.")
+            return
+        end
+
+        local entries = DeserializeEntries(util.Decompress(compressed))
+        if ( !istable(entries) ) then
+            ax.util:PrintWarning("Hotreload push: received an invalid Lua delta, skipped.")
             return
         end
 
         ax.util.reloadFiles = ax.util.reloadFiles or {}
-        local count = 0
+        for _, entry in ipairs(entries) do
+            ax.util.reloadFiles[entry.path] = entry.code
+        end
 
-        for path, code in pairs(files) do
-            if ( isstring(path) and isstring(code) ) then
-                ax.util.reloadFiles[path] = code
-                count = count + 1
+        local touchedModules = {}
+        local applied = 0
+        local failed = 0
+
+        for _, entry in ipairs(entries) do
+            local chunk, err = CompileString(entry.code, "gamemodes/" .. entry.path, false)
+            if ( !isfunction(chunk) ) then
+                ax.util:PrintError("Hotreload push compile failed in " .. entry.path .. ": " .. tostring(err))
+                failed = failed + 1
+            else
+                local moduleFolder = string.match(entry.path, "^.-/modules/([^/]+)/")
+                local mod = moduleFolder and ax.module and ax.module.stored[moduleFolder] or nil
+                local prevModule = MODULE
+
+                MODULE = mod
+                local ok, runErr = pcall(chunk)
+                MODULE = prevModule
+
+                if ( !ok ) then
+                    ax.util:PrintError("Hotreload push runtime error in " .. entry.path .. ": " .. tostring(runErr))
+                    failed = failed + 1
+                else
+                    applied = applied + 1
+                    if ( mod and moduleFolder ) then
+                        touchedModules[moduleFolder] = mod
+                    end
+                end
             end
         end
 
-        if ( count == 0 ) then return end
-
-        ax.util:PrintSuccess(string.format("Hotreload push: applying %d updated Lua file(s).", count))
-
-        -- Run outside net.Receive so hooks and panels are not replaced mid-receive.
-        timer.Simple(0, function()
-            if ( cvarEnabled:GetBool() ) then
-                ax.hotReloadNow()
+        for _, mod in pairs(touchedModules) do
+            if ( ax.hook and isstring(mod.uniqueID) ) then
+                ax.hook:AttachHooks(mod, "module." .. mod.uniqueID)
             end
+        end
+
+        ax.util:PrintSuccess(string.format("Hotreload push: applied %d file(s) on client (%d failed).", applied, failed))
+
+        timer.Simple(0, function()
+            hook.Run("PostLuaRefresh")
         end)
     end
 
@@ -130,7 +261,7 @@ if ( CLIENT ) then
                 return
             end
 
-            incoming = { chunks = {}, count = 0, expected = chunkCount }
+            incoming = { chunks = {}, count = 0, expected = chunkCount, total = totalBytes }
             return
         end
 
@@ -140,7 +271,7 @@ if ( CLIENT ) then
         local size = net.ReadUInt(16)
         local data = net.ReadData(size)
 
-        if ( index < 1 or index > incoming.expected ) then return end
+        if ( index < 1 or index > incoming.expected or #data != size ) then return end
 
         if ( incoming.chunks[index] == nil ) then
             incoming.chunks[index] = data
@@ -148,10 +279,21 @@ if ( CLIENT ) then
         end
 
         if ( incoming.count >= incoming.expected ) then
-            local chunks = incoming.chunks
+            local ordered = {}
+            for i = 1, incoming.expected do
+                if ( incoming.chunks[i] == nil ) then
+                    ax.util:PrintWarning("Hotreload push: missing chunk, delta dropped.")
+                    incoming = nil
+                    return
+                end
+
+                ordered[i] = incoming.chunks[i]
+            end
+
+            local totalBytes = incoming.total
             incoming = nil
 
-            ApplyDelta(table.concat(chunks, ""))
+            ApplyDelta(table.concat(ordered, ""), totalBytes)
         end
     end)
 end
