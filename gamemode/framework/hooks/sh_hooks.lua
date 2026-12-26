@@ -133,10 +133,18 @@ end, function()
     return commands
 end)
 
-hook.Add("OnReloaded", RELOAD_TIMER, function()
+--- Schedules one debounced hot reload pass after a quiet interval.
+-- Used by the OnReloaded hook and by the HolyLib autorefresh bridge.
+-- @realm shared
+-- @usage ax.hotReloadSchedule()
+ax.hotReloadSchedule = function()
     timer.Create(RELOAD_TIMER, DEBOUNCE, 1, function()
         OnHotReloadOnce()
     end)
+end
+
+hook.Add("OnReloaded", RELOAD_TIMER, function()
+    ax.hotReloadSchedule()
 end)
 
 function GM:CanPlayerBecomeFaction(factionTable, client)

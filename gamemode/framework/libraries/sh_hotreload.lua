@@ -25,6 +25,7 @@ local CHUNK_SIZE = 16384
 local MAX_MESSAGES_PER_TICK = 2
 
 local cvarEnabled = CreateConVar("ax_hotreload_push", "0", FCVAR_ARCHIVE + FCVAR_REPLICATED, "Push changed shared/client Lua files to clients on hot reload. Development servers only.")
+local cvarWatch = CreateConVar("ax_hotreload_watch", "0", FCVAR_ARCHIVE, "Watch schema and module Lua files by mtime and trigger one debounced reload pass on changes. Development servers only.")
 
 -- 4-byte little-endian lengths avoid net.WriteString limits and JSON parser limits.
 local function PackLength(n)
@@ -82,6 +83,87 @@ end
 
 if ( SERVER ) then
     util.AddNetworkString(NET_NAME)
+
+    -- With HolyLib autorefresh active, GMod would otherwise reload individual files out of
+    -- module order. Block that for our schema and module trees and run one atomic pass instead.
+    hook.Add("HolyLib:PreLuaAutoRefresh", "ax.hotreload.blockNative", function(relPath, fileName)
+        if ( !ax.hotReloadSchedule ) then return end
+
+        local rel = tostring(relPath or ""):gsub("\\", "/")
+        local name = tostring(fileName or "")
+
+        local path = rel .. name
+        if ( !string.EndsWith(path, ".lua") ) then path = path .. ".lua" end
+
+        if ( string.StartWith(path, "gamemodes/tgrp/gamemode/") or string.StartWith(path, "gamemodes/parallax/gamemode/modules/") ) then
+            ax.hotReloadSchedule()
+            return true
+        end
+    end)
+
+    -- GMod's own Auto Refresh cycle is unreliable on Linux dedicated servers. This small
+    -- poller watches our module and schema trees by mtime and feeds the same debounce timer.
+    local WATCH_ROOTS = { "tgrp/gamemode/modules/", "tgrp/gamemode/schema/", "parallax/gamemode/modules/" }
+    local watchTimes = nil
+    local trackedPaths = {}
+    local lastScan = 0
+
+    local function CollectLuaFiles(dirPath, out)
+        local files, dirs = file.Find(dirPath .. "*", "LUA")
+
+        for i = 1, #files do
+            local name = files[i]
+            if ( string.EndsWith(name, ".lua") and !string.StartWith(name, "_") ) then
+                out[#out + 1] = dirPath .. name
+            end
+        end
+
+        for i = 1, #dirs do
+            CollectLuaFiles(dirPath .. dirs[i] .. "/", out)
+        end
+    end
+
+    local function RefreshTrackedPaths()
+        local paths = {}
+        for i = 1, #WATCH_ROOTS do
+            CollectLuaFiles(WATCH_ROOTS[i], paths)
+        end
+        trackedPaths = paths
+    end
+
+    timer.Create("ax.hotreload.watch", 0.5, 0, function()
+        if ( !cvarWatch:GetBool() or !ax.hotReloadSchedule ) then return end
+
+        local now = CurTime()
+        if ( now - lastScan >= 3 or !watchTimes ) then
+            lastScan = now
+            RefreshTrackedPaths()
+        end
+
+        local bFirst = watchTimes == nil
+        local nextTimes = {}
+        local bChanged = false
+
+        for i = 1, #trackedPaths do
+            local path = trackedPaths[i]
+            local mtime = file.Time(path, "LUA") or 0
+            nextTimes[path] = mtime
+
+            if ( !bFirst and watchTimes[path] != mtime ) then
+                bChanged = true
+            end
+        end
+
+        if ( !bFirst and #trackedPaths != table.Count(watchTimes) ) then
+            bChanged = true
+        end
+
+        watchTimes = nextTimes
+
+        if ( bChanged ) then
+            ax.hotReloadSchedule()
+        end
+    end)
 
     hook.Add("Tick", "ax.hotreload.queue", function()
         local queue = ax.hotreload.sendQueue
